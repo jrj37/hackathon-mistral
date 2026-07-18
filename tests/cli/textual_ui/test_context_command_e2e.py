@@ -58,9 +58,9 @@ async def test_context_command_opens_the_inspector() -> None:
         await _type_context_command(pilot, app)
 
         inspector = app.query_one(ContextInspectorApp)
-        summary = str(inspector.query_one(".context-inspector-summary").render())
-        assert "Context:" in summary
-        assert "Tool results" in summary
+        rows = [str(r.render()) for r in inspector.query(".context-inspector-row")]
+        assert rows, "inspector opened with no rows"
+        assert any("grep" in row for row in rows)
 
 
 @pytest.mark.asyncio

@@ -3419,8 +3419,11 @@ class VibeApp(App):  # noqa: PLR0904
             proposal = await self.agent_loop.propose_context_triage(breakdown)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            proposal = TriageProposal.defaults(breakdown, failed=True)
+        except Exception as exc:
+            logger.warning("Context inspector triage task failed", exc_info=exc)
+            proposal = TriageProposal.defaults(
+                breakdown, failed=True, failure_reason=type(exc).__name__
+            )
         if inspector.is_mounted:
             inspector.apply_proposal(proposal)
 

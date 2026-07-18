@@ -134,6 +134,7 @@ class ContextInspectorApp(VimNavigationMixin, Vertical):
         self._selected = 0
         self._proposal_pending = True
         self._proposal_failed = False
+        self._failure_reason = ""
         self._row_widgets: list[NoMarkupStatic] = []
         self._rows_container: VerticalScroll | None = None
         self._summary_widget: NoMarkupStatic | None = None
@@ -143,8 +144,8 @@ class ContextInspectorApp(VimNavigationMixin, Vertical):
     # ---- composition -------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        self._summary_widget = NoMarkupStatic("", classes="context-inspector-summary")
-        yield self._summary_widget
+        # No per-kind token breakdown here: the status bar already reports total
+        # usage, and the rows below carry the per-item numbers that matter.
         self._status_widget = NoMarkupStatic("", classes="context-inspector-status")
         yield self._status_widget
         self._rows_container = VerticalScroll(id="context-inspector-rows")
@@ -198,6 +199,7 @@ class ContextInspectorApp(VimNavigationMixin, Vertical):
         """Fill in the model's suggestions once they arrive (may never happen)."""
         self._proposal_pending = False
         self._proposal_failed = proposal.failed
+        self._failure_reason = proposal.failure_reason
         if not proposal.failed:
             self._actions.update(proposal.actions)
             self._reasons = dict(proposal.reasons)
@@ -213,32 +215,9 @@ class ContextInspectorApp(VimNavigationMixin, Vertical):
     # ---- rendering ---------------------------------------------------
 
     def _render_all(self) -> None:
-        self._render_summary()
         self._render_status()
         self._render_rows()
         self._render_footer()
-
-    def _render_summary(self) -> None:
-        if self._summary_widget is None:
-            return
-        total = self._breakdown.total_tokens
-        share = (
-            f" ({round(100 * total / self._context_limit)}% of window)"
-            if self._context_limit
-            else ""
-        )
-        parts = [f"Context: {_format_tokens(total)} tokens{share}"]
-        for kind, kind_tokens in sorted(
-            self._breakdown.kind_totals.items(), key=lambda kv: -kv[1]
-        ):
-            if not kind_tokens:
-                continue
-            percent = round(100 * kind_tokens / total) if total else 0
-            parts.append(
-                f"  {_KIND_LABELS.get(kind, kind)}: "
-                f"{_format_tokens(kind_tokens)} ({percent}%)"
-            )
-        self._summary_widget.update("\n".join(parts))
 
     def _render_status(self) -> None:
         if self._status_widget is None:
@@ -247,6 +226,8 @@ class ContextInspectorApp(VimNavigationMixin, Vertical):
             text = "Asking Mistral what to keep…  (you can already choose)"
         elif self._proposal_failed:
             text = "Proposal unavailable — defaults applied, choose freely."
+            if self._failure_reason:
+                text += f"  [{self._failure_reason}]"
         elif not self._ideas:
             text = "No distinct ideas found. Adjust the items below as you like."
         else:

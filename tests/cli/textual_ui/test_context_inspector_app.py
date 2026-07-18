@@ -53,13 +53,18 @@ class _Harness(App):
 
 
 @pytest.mark.asyncio
-async def test_inspector_renders_the_breakdown():
+async def test_inspector_shows_no_per_kind_token_breakdown():
+    """The status bar already reports usage; the panel stays uncluttered."""
     app = _Harness()
     async with app.run_test() as pilot:
         await pilot.pause()
-        rendered = str(app.inspector.query_one(".context-inspector-summary").render())
-        assert "Context:" in rendered
-        assert "Tool results" in rendered
+        assert not app.inspector.query(".context-inspector-summary")
+
+        rendered = " ".join(
+            str(r.render()) for r in app.inspector.query(".context-inspector-row")
+        )
+        for noise in ("System prompt:", "Your messages:", "Assistant replies:"):
+            assert noise not in rendered
 
 
 @pytest.mark.asyncio
@@ -132,6 +137,22 @@ async def test_failed_proposal_is_reported_without_losing_the_screen():
         status = str(app.inspector.query_one(".context-inspector-status").render())
         assert "unavailable" in status
         assert len(app.inspector.query(".context-inspector-row")) > 0
+
+
+@pytest.mark.asyncio
+async def test_failure_reason_is_shown_so_the_state_is_diagnosable():
+    app = _Harness()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.inspector.apply_proposal(
+            TriageProposal.defaults(
+                app.breakdown, failed=True, failure_reason="timed out after 45s"
+            )
+        )
+        await pilot.pause()
+
+        status = str(app.inspector.query_one(".context-inspector-status").render())
+        assert "timed out after 45s" in status
 
 
 @pytest.mark.asyncio

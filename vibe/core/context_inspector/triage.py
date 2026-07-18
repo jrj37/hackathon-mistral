@@ -15,6 +15,7 @@ import re
 from typing import TYPE_CHECKING, Literal, get_args
 
 from vibe.core.context_inspector.breakdown import ContextBreakdown, ItemKind
+from vibe.core.logger import logger
 from vibe.core.types import LLMMessage, Role
 from vibe.core.utils.tokens import approx_token_count, truncate_middle_to_tokens
 
@@ -97,10 +98,15 @@ class TriageProposal:
     reasons: dict[str, str]
     ideas: tuple[Idea, ...] = ()
     failed: bool = False
+    failure_reason: str = ""
 
     @classmethod
     def defaults(
-        cls, breakdown: ContextBreakdown, *, failed: bool = False
+        cls,
+        breakdown: ContextBreakdown,
+        *,
+        failed: bool = False,
+        failure_reason: str = "",
     ) -> TriageProposal:
         return cls(
             actions={
@@ -109,6 +115,7 @@ class TriageProposal:
             },
             reasons={},
             failed=failed,
+            failure_reason=failure_reason,
         )
 
 
@@ -127,6 +134,15 @@ def render_triage_request(breakdown: ContextBreakdown) -> str:
         if item.preview:
             lines.append(f"  preview: {item.preview}")
     return "\n".join(lines)
+
+
+def _describe(exc: BaseException) -> str:
+    """Short, screen-sized reason for the status line."""
+    if isinstance(exc, TimeoutError):
+        return f"timed out after {PROPOSAL_TIMEOUT_SECONDS:.0f}s"
+    detail = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    name = type(exc).__name__
+    return f"{name}: {detail[:80]}" if detail else name
 
 
 def _coerce_action(raw: object) -> TriageAction | None:
@@ -272,7 +288,12 @@ async def propose_triage(
             ),
             timeout=timeout,
         )
-    except Exception:  # advisory: degrade on failure or timeout, never block
-        return TriageProposal.defaults(breakdown, failed=True)
+    except Exception as exc:  # advisory: degrade on failure or timeout
+        # Logged, not silent: degrading without a trace made the "Proposal
+        # unavailable" state impossible to diagnose from the outside.
+        logger.warning("Context triage proposal failed", exc_info=exc)
+        return TriageProposal.defaults(
+            breakdown, failed=True, failure_reason=_describe(exc)
+        )
 
     return parse_triage_response(result.message.content or "", breakdown)
