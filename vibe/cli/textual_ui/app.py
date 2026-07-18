@@ -184,6 +184,7 @@ from vibe.core.config import DEFAULT_THEME, AnyVibeConfig, ModelConfig
 from vibe.core.config.patch import escape_json_pointer_token
 from vibe.core.context_inspector.apply import TriagePlan, build_plan
 from vibe.core.context_inspector.breakdown import ContextBreakdown
+from vibe.core.context_inspector.triage import TriageProposal
 from vibe.core.data_retention import DATA_RETENTION_MESSAGE
 from vibe.core.hooks.models import HookStartEvent
 from vibe.core.log_reader import LogReader
@@ -3411,7 +3412,15 @@ class VibeApp(App):  # noqa: PLR0904
     async def _load_triage_proposal(
         self, inspector: ContextInspectorApp, breakdown: ContextBreakdown
     ) -> None:
-        proposal = await self.agent_loop.propose_context_triage(breakdown)
+        # This runs detached, so an escaping exception would be swallowed by
+        # asyncio and leave the screen stuck on "Asking Mistral…" forever. The
+        # screen must always resolve to either a proposal or a stated failure.
+        try:
+            proposal = await self.agent_loop.propose_context_triage(breakdown)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            proposal = TriageProposal.defaults(breakdown, failed=True)
         if inspector.is_mounted:
             inspector.apply_proposal(proposal)
 

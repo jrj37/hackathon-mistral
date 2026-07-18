@@ -119,3 +119,30 @@ async def test_applying_a_drop_purges_that_material_from_the_context() -> None:
         # matters here is that the bulky payload is gone from the live history.
         history = " ".join(m.content or "" for m in app.agent_loop.messages)
         assert "bulk bulk bulk" not in history
+
+
+@pytest.mark.asyncio
+async def test_screen_resolves_even_when_the_proposal_raises() -> None:
+    """Regression: an exception in the detached task left the screen stuck.
+
+    asyncio swallows exceptions from tasks nobody awaits, so the status stayed
+    on 'Asking Mistral…' forever with no ideas and no way to know why.
+    """
+    app = build_test_vibe_app()
+    async with app.run_test() as pilot:
+        await pilot.pause(0.1)
+        _seed_conversation(app)
+
+        async def boom(_breakdown):
+            raise RuntimeError("backend exploded")
+
+        app.agent_loop.propose_context_triage = boom
+
+        await _type_context_command(pilot, app)
+        for _ in range(6):
+            await pilot.pause(0.1)
+
+        inspector = app.query_one(ContextInspectorApp)
+        status = str(inspector.query_one(".context-inspector-status").render())
+        assert "Asking Mistral" not in status
+        assert "unavailable" in status

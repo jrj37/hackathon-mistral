@@ -7,6 +7,7 @@ something unparseable.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 import json
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Literal, get_args
 
 from vibe.core.context_inspector.breakdown import ContextBreakdown, ItemKind
 from vibe.core.types import LLMMessage, Role
+from vibe.core.utils.tokens import approx_token_count, truncate_middle_to_tokens
 
 if TYPE_CHECKING:
     from vibe.core.compaction.manager import CompletionFn
@@ -32,6 +34,11 @@ DEFAULT_ACTIONS: dict[ItemKind, TriageAction] = {
     "assistant": "summarize",
     "tool_result": "summarize",
 }
+
+# The user is watching this screen, so the request is bounded rather than
+# cache-friendly, and it always resolves within a predictable wait.
+DIGEST_MAX_TOKENS = 12_000
+PROPOSAL_TIMEOUT_SECONDS = 45.0
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 _TRIAGE_INSTRUCTIONS = """\
@@ -204,31 +211,68 @@ def parse_triage_response(text: str, breakdown: ContextBreakdown) -> TriagePropo
     return TriageProposal(actions, reasons, ideas)
 
 
+def render_digest(messages: Sequence[LLMMessage], *, max_tokens: int) -> str:
+    """Newest-first digest of the conversation, within a token budget.
+
+    Tool result *bodies* are deliberately excluded. They are the bulk of the
+    context but almost never where the ideas live, and sending them makes the
+    proposal slowest exactly when the context is large — i.e. whenever
+    ``/context`` is worth opening. Their existence still shows up in the item
+    list, which the request carries separately.
+    """
+    blocks: list[str] = []
+    remaining = max_tokens
+    for message in reversed(list(messages)):
+        if message.role in {Role.system, Role.tool}:
+            continue
+        text = (message.content or "").strip()
+        if not text:
+            continue
+        if remaining <= 0:
+            break
+        if approx_token_count(text) > remaining:
+            text = truncate_middle_to_tokens(text, remaining)
+        remaining -= approx_token_count(text)
+        blocks.append(f"### {message.role.value}\n{text}")
+
+    blocks.reverse()
+    return "\n\n".join(blocks)
+
+
 async def propose_triage(
     breakdown: ContextBreakdown,
     *,
     complete: CompletionFn,
     model: ModelConfig,
     history: Sequence[LLMMessage] = (),
+    timeout: float = PROPOSAL_TIMEOUT_SECONDS,
 ) -> TriageProposal:
-    """Ask the model which items to keep; never raises.
+    """Ask the model which items to keep; never raises, never hangs.
 
-    Rides on ``history`` so the request reuses the conversation's token prefix
-    and the model can judge items against what actually happened.
+    Sends a bounded digest rather than the live history: the inspector is a
+    foreground screen the user is staring at, so a bounded, predictable request
+    beats a cache-friendly but unbounded one.
     """
     if not breakdown.triageable_items:
         return TriageProposal.defaults(breakdown)
 
-    request = LLMMessage(role=Role.user, content=render_triage_request(breakdown))
+    digest = render_digest(history, max_tokens=DIGEST_MAX_TOKENS)
+    content = render_triage_request(breakdown)
+    if digest:
+        content += f"\n\n## Conversation\n{digest}"
+
     try:
-        result = await complete(
-            model=model,
-            messages=[*history, request],
-            tools=None,
-            tool_choice=None,
-            call_type="secondary_call",
+        result = await asyncio.wait_for(
+            complete(
+                model=model,
+                messages=[LLMMessage(role=Role.user, content=content)],
+                tools=None,
+                tool_choice=None,
+                call_type="secondary_call",
+            ),
+            timeout=timeout,
         )
-    except Exception:  # advisory call: any failure degrades to defaults
+    except Exception:  # advisory: degrade on failure or timeout, never block
         return TriageProposal.defaults(breakdown, failed=True)
 
     return parse_triage_response(result.message.content or "", breakdown)

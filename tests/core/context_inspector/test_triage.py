@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -8,9 +9,11 @@ from vibe.core.context_inspector.breakdown import build_breakdown
 from vibe.core.context_inspector.triage import (
     parse_triage_response,
     propose_triage,
+    render_digest,
     render_triage_request,
 )
 from vibe.core.types import LLMChunk, LLMMessage, Role
+from vibe.core.utils.tokens import approx_token_count
 
 
 def _messages() -> list[LLMMessage]:
@@ -122,3 +125,80 @@ async def test_propose_triage_returns_parsed_actions():
 
     proposal = await propose_triage(breakdown, complete=responding, model=object())
     assert proposal.actions[tool_item.id] == "purge"
+
+
+# ---- digest and resilience ------------------------------------------
+
+
+def test_digest_excludes_tool_result_bodies():
+    """Tool payloads are the bulk and almost never where the ideas live."""
+    messages = [
+        LLMMessage(role=Role.system, content="system prompt text"),
+        LLMMessage(role=Role.user, content="the actual request"),
+        LLMMessage(role=Role.tool, content="ENORMOUS", tool_call_id="c1", name="grep"),
+        LLMMessage(role=Role.assistant, content="my reply"),
+    ]
+    digest = render_digest(messages, max_tokens=10_000)
+
+    assert "the actual request" in digest
+    assert "my reply" in digest
+    assert "ENORMOUS" not in digest
+    assert "system prompt text" not in digest
+
+
+def test_digest_respects_its_token_budget():
+    messages = [LLMMessage(role=Role.user, content="word " * 5_000)]
+    digest = render_digest(messages, max_tokens=100)
+    assert approx_token_count(digest) <= 400  # budget + heading overhead
+
+
+def test_digest_keeps_the_newest_turns():
+    messages = [
+        LLMMessage(role=Role.user, content="oldest " * 400),
+        LLMMessage(role=Role.user, content="NEWEST TURN"),
+    ]
+    digest = render_digest(messages, max_tokens=60)
+    assert "NEWEST TURN" in digest
+
+
+def test_digest_of_empty_history_is_empty():
+    assert render_digest([], max_tokens=1_000) == ""
+
+
+@pytest.mark.asyncio
+async def test_propose_triage_degrades_on_timeout():
+    """Regression: a hanging call left the screen stuck on 'Asking Mistral…'."""
+    breakdown = _breakdown()
+
+    async def never_returns(**_kwargs):
+        await asyncio.sleep(30)
+
+    proposal = await propose_triage(
+        breakdown, complete=never_returns, model=object(), timeout=0.05
+    )
+
+    assert proposal.failed is True
+    user_item = next(i for i in breakdown.items if i.kind == "user_message")
+    assert proposal.actions[user_item.id] == "verbatim"
+
+
+@pytest.mark.asyncio
+async def test_propose_triage_does_not_send_the_live_history_verbatim():
+    seen: dict = {}
+
+    async def capture(**kwargs):
+        seen.update(kwargs)
+        return LLMChunk(message=LLMMessage(role=Role.assistant, content="{}"))
+
+    await propose_triage(
+        _breakdown(),
+        complete=capture,
+        model=object(),
+        history=[
+            LLMMessage(role=Role.tool, content="BULK", tool_call_id="c1", name="grep")
+        ],
+    )
+
+    # One synthesised request, not the conversation replayed.
+    assert len(seen["messages"]) == 1
+    assert "BULK" not in (seen["messages"][0].content or "")
