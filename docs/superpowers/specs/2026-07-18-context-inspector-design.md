@@ -22,11 +22,23 @@ Two consequences fall out of that gap:
 
 ## Approach
 
-`/context` opens a bottom-panel screen showing a mechanical breakdown of the
-context. Mistral proposes an action per item; the user adjusts; applying runs
-compaction with those decisions enforced.
+`/context` opens a bottom-panel screen with two sections, answering two
+different questions.
 
-Three actions per item:
+**Ideas — "what must survive".** Mistral extracts the decisions, plans,
+constraints, and proposed improvements the conversation produced, each written
+as a self-contained sentence. The user multi-selects which ones to carry
+forward (`Space` toggles, `a`/`n` select all or none). A kept idea is copied
+into the envelope verbatim *and* named in the summarizer's instructions — the
+verbatim copy is the guarantee, the instruction only improves the prose around
+it.
+
+Structural rows alone turned out to be too thin in practice: "Your message",
+"Assistant reply" tells the user nothing about what they would lose. Ideas
+restore the semantic layer.
+
+**Items — "where did the tokens go".** The structural breakdown, where bulk
+tool output gets dropped. Three actions per item:
 
 | Action | Meaning | Enforcement |
 |---|---|---|
@@ -68,6 +80,16 @@ time the purge runs. `message_key()` uses `message_id`, falling back to
 **Purged tool results keep their slot with a placeholder.** Dropping a tool
 result would orphan its `tool_call` and the API rejects the pair. Tool messages
 and assistants carrying tool calls are stubbed; everything else is omitted.
+
+**The projection scales with what is summarized.** A fixed summary estimate
+made the footer read `~8.9k → ~9.1k tokens (dropped 1.1k)` — dropping material
+appeared to *grow* the context, because the system prompt dominated and the
+estimate never moved. `estimated_summary_tokens()` now scales with
+`summarized_tokens` (a tenth, floored and capped), so the figure responds to
+the user's choices.
+
+**Ideas and items parse independently.** A malformed `items` block must not
+cost the user their ideas, and vice versa — each degrades on its own.
 
 ## Error handling
 

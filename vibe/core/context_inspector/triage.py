@@ -51,9 +51,35 @@ searches that found nothing, listings already acted upon.
 Be decisive: purging bulk tool output is what reclaims context. Preserving \
 everything defeats the purpose.
 
+Then, separately, extract the IDEAS this conversation produced — the things \
+that would be a genuine loss if they vanished. An idea is a decision taken, a \
+plan agreed, a constraint stated, a design chosen, a bug diagnosed, or an \
+improvement proposed for a feature. Not a narration of what happened.
+
+For each idea write a "detail" that stands on its own: someone reading only \
+that sentence, with no other context, must be able to act on it. Name the \
+feature, file, or bug it concerns. Extract every distinct idea you find — \
+being exhaustive here matters more than being brief.
+
 Reply with JSON only, no prose:
 {"items": [{"id": "<item id>", "action": "<action>", "reason": "<max 8 \
-words>"}]}"""
+words>"}],
+ "ideas": [{"title": "<max 8 words>", "detail": "<1-3 self-contained \
+sentences>", "keep": true}]}"""
+
+
+@dataclass(frozen=True)
+class Idea:
+    """One decision, plan, or constraint the conversation produced.
+
+    ``keep`` carries the model's recommendation; the user's toggle in the
+    inspector is what actually decides.
+    """
+
+    id: str
+    title: str
+    detail: str
+    keep: bool = True
 
 
 @dataclass(frozen=True)
@@ -62,6 +88,7 @@ class TriageProposal:
 
     actions: dict[str, TriageAction]
     reasons: dict[str, str]
+    ideas: tuple[Idea, ...] = ()
     failed: bool = False
 
     @classmethod
@@ -102,6 +129,40 @@ def _coerce_action(raw: object) -> TriageAction | None:
     return value if value in TRIAGE_ACTIONS else None  # type: ignore[return-value]
 
 
+def _parse_ideas(payload: object) -> tuple[Idea, ...]:
+    """Read the ideas block, skipping anything malformed.
+
+    Ideas are independent of item triage: a broken ideas list must not cost
+    the user their per-item actions, and vice versa.
+    """
+    entries = payload.get("ideas") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return ()
+
+    ideas: list[Idea] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        detail = entry.get("detail")
+        if not isinstance(detail, str) or not detail.strip():
+            continue
+        title = entry.get("title")
+        clean_title = (
+            title.strip()
+            if isinstance(title, str) and title.strip()
+            else detail.strip()
+        )
+        ideas.append(
+            Idea(
+                id=f"idea-{len(ideas)}",
+                title=clean_title,
+                detail=detail.strip(),
+                keep=entry.get("keep") is not False,
+            )
+        )
+    return tuple(ideas)
+
+
 def parse_triage_response(text: str, breakdown: ContextBreakdown) -> TriageProposal:
     """Read a triage payload, falling back per item on anything malformed.
 
@@ -118,9 +179,11 @@ def parse_triage_response(text: str, breakdown: ContextBreakdown) -> TriagePropo
     except ValueError:
         return TriageProposal(proposal.actions, {}, failed=True)
 
+    ideas = _parse_ideas(payload)
     entries = payload.get("items") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
-        return TriageProposal(proposal.actions, {}, failed=True)
+        # Ideas may still have parsed; keep them rather than losing everything.
+        return TriageProposal(proposal.actions, {}, ideas, failed=not ideas)
 
     actions = dict(proposal.actions)
     reasons: dict[str, str] = {}
@@ -138,7 +201,7 @@ def parse_triage_response(text: str, breakdown: ContextBreakdown) -> TriagePropo
         if isinstance(reason, str) and reason.strip():
             reasons[item_id] = reason.strip()
 
-    return TriageProposal(actions, reasons)
+    return TriageProposal(actions, reasons, ideas)
 
 
 async def propose_triage(

@@ -3432,7 +3432,12 @@ class VibeApp(App):  # noqa: PLR0904
     ) -> None:
         self._cancel_context_triage_task()
         breakdown = self.agent_loop.build_context_breakdown()
-        plan = build_plan(breakdown, message.actions, list(self.agent_loop.messages))
+        plan = build_plan(
+            breakdown,
+            message.actions,
+            list(self.agent_loop.messages),
+            message.kept_ideas,
+        )
         await self._switch_to_input_app()
 
         if not self.event_handler:
@@ -3455,8 +3460,13 @@ class VibeApp(App):  # noqa: PLR0904
     ) -> None:
         self._agent_running = True
         try:
+            instructions = extra_instructions
+            if plan and plan.summary_instructions:
+                instructions = "\n\n".join(
+                    part for part in (instructions, plan.summary_instructions) if part
+                )
             await self.agent_loop.compact(
-                extra_instructions=extra_instructions,
+                extra_instructions=instructions,
                 purge_keys=plan.purge_keys if plan else None,
                 preserve_messages=plan.preserve_messages if plan else (),
             )

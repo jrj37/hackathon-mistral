@@ -1918,6 +1918,17 @@ FeedbackBar {
     text-style: bold reverse;
 }
 
+.context-inspector-heading {
+    height: auto;
+    color: $primary;
+    text-style: bold;
+}
+
+.context-inspector-idea-kept {
+    color: $success;
+    text-style: bold;
+}
+
 .context-inspector-footer {
     height: auto;
     text-style: bold;
