@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from vibe.core.context_inspector.triage import Idea
+from vibe.core.context_inspector.triage import Idea, idea_bullet
 
 CONTEXT_FILE_NAME = "CONTEXT.md"
 _TITLE = "# Session context"
@@ -39,7 +39,7 @@ def render_section(
     if goal.strip():
         parts.append(f"### Goal\n\n{goal.strip()}")
     if ideas:
-        kept = "\n".join(f"- {idea.title}: {idea.detail}" for idea in ideas)
+        kept = "\n".join(idea_bullet(idea) for idea in ideas)
         parts.append(f"### Ideas kept\n\n{kept}")
     if summary.strip():
         parts.append(f"### Summary\n\n{summary.strip()}")

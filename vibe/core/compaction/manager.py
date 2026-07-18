@@ -12,6 +12,7 @@ from vibe.core.compaction.context import (
 from vibe.core.context_inspector.apply import apply_purge
 from vibe.core.prompts import UtilityPrompt
 from vibe.core.types import ContextTooLongError, LLMMessage, Role
+from vibe.core.utils.tokens import approx_token_count
 
 if TYPE_CHECKING:
     from vibe.core.config import AnyVibeConfig, ModelConfig
@@ -123,9 +124,12 @@ class CompactionManager:
         )
         self._messages.reset([system_message, envelope])
         await self._reset_session()
-        # Context size is unknown without an API call; the next LLM turn
-        # recomputes it accurately from real usage.
-        self._stats().context_tokens = 0
+        # Estimated immediately so the status bar reflects the compacted size
+        # instead of showing 0 until the next turn; the next LLM call replaces
+        # the estimate with real usage.
+        self._stats().context_tokens = sum(
+            approx_token_count(message.content or "") for message in self._messages
+        )
         await self._save()
         return summary
 

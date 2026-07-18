@@ -191,7 +191,7 @@ from vibe.core.context_inspector.context_file import (
     append_section,
     render_section,
 )
-from vibe.core.context_inspector.triage import TriageProposal
+from vibe.core.context_inspector.triage import heuristic_proposal
 from vibe.core.data_retention import DATA_RETENTION_MESSAGE
 from vibe.core.hooks.models import HookStartEvent
 from vibe.core.log_reader import LogReader
@@ -3449,8 +3449,12 @@ class VibeApp(App):  # noqa: PLR0904
             raise
         except Exception as exc:
             logger.warning("Context inspector triage task failed", exc_info=exc)
-            proposal = TriageProposal.defaults(
-                breakdown, failed=True, failure_reason=type(exc).__name__
+            # Even the unexpected-crash path keeps the suggestions promise:
+            # offline heuristics stand in for the model.
+            proposal = heuristic_proposal(
+                breakdown,
+                list(self.agent_loop.messages),
+                failure_reason=type(exc).__name__,
             )
         if inspector.is_mounted:
             inspector.apply_proposal(proposal)

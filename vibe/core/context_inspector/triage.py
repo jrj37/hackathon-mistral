@@ -43,9 +43,19 @@ DEFAULT_ACTIONS: dict[ItemKind, TriageAction] = {
 # (the backend was still generating when the deadline hit).
 DIGEST_MAX_TOKENS = 6_000
 PROPOSAL_TIMEOUT_SECONDS = 90.0
+# Two short attempts beat one long one: the Mistral SDK retries 429s
+# internally with backoff, so a single long deadline just dies mid-backoff.
+# The second attempt halves the digest to shrink both cost and latency.
+PROPOSAL_ATTEMPTS = 2
 # Hard ceiling on extracted ideas: bounds the reply size (the timeout's main
 # driver) and keeps the inspector list scannable.
 MAX_IDEAS = 4
+# A lone tool result above this is proposed for removal by the offline
+# heuristics — bulk output is what compaction exists to reclaim.
+_HEURISTIC_BULK_TOKENS = 1_000
+_HEURISTIC_TITLE_CHARS = 60
+_HEURISTIC_DETAIL_CHARS = 240
+_HEURISTIC_GOAL_CHARS = 100
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 _TRIAGE_INSTRUCTIONS = """\
@@ -162,10 +172,10 @@ def render_triage_request(breakdown: ContextBreakdown) -> str:
     return "\n".join(lines)
 
 
-def _describe(exc: BaseException) -> str:
+def _describe(exc: BaseException, timeout: float = PROPOSAL_TIMEOUT_SECONDS) -> str:
     """Short, screen-sized reason for the status line."""
     if isinstance(exc, TimeoutError):
-        return f"timed out after {PROPOSAL_TIMEOUT_SECONDS:.0f}s"
+        return f"timed out after {timeout:.0f}s"
     detail = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
     name = type(exc).__name__
     return f"{name}: {detail[:80]}" if detail else name
@@ -291,6 +301,211 @@ def render_digest(messages: Sequence[LLMMessage], *, max_tokens: int) -> str:
     return "\n\n".join(blocks)
 
 
+def _collapse(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _clip(text: str, limit: int) -> str:
+    """Shorten to ``limit`` without cutting mid-word."""
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:—-") + "…"
+
+
+_HEURISTIC_TITLE_PREFIX = "You asked: "
+
+
+def idea_bullet(idea: Idea) -> str:
+    """Render an idea as one bullet line for envelopes and CONTEXT.md.
+
+    Heuristic ideas carry a clip of their own detail as the title; printing
+    "clipped title…: full detail" reads as a stutter. The title is only
+    written when it adds information beyond the detail.
+    """
+    core = idea.title.removeprefix(_HEURISTIC_TITLE_PREFIX).rstrip("…").strip()
+    if core and idea.detail.startswith(core):
+        prefix = (
+            _HEURISTIC_TITLE_PREFIX
+            if idea.title.startswith(_HEURISTIC_TITLE_PREFIX)
+            else ""
+        )
+        return f"- {prefix}{idea.detail}"
+    return f"- {idea.title}: {idea.detail}"
+
+
+def _user_requests(history: Sequence[LLMMessage]) -> list[str]:
+    return [
+        _collapse(message.content or "")
+        for message in history
+        if message.role == Role.user
+        and not message.injected
+        and (message.content or "").strip()
+    ]
+
+
+# A line starting a list point: "1. Productivité — …", "2) …", "- …", "• …".
+_LIST_POINT_RE = re.compile(
+    r"^\s{0,3}(?:\d{1,2}[.)]|[-•*])\s+(\S.{3,})\s*$", re.MULTILINE
+)
+# Ordering words that open an enumeration written as prose paragraphs:
+# "Il y a d'abord…", "Ensuite, il y a…", "Enfin…" / "first… then… finally…".
+_SEQUENCE_MARKER_RE = re.compile(
+    r"\b(d['’]abord|ensuite|enfin|puis|premi[èe]rement|deuxi[èe]mement|"
+    r"troisi[èe]mement|first(?:ly)?|second(?:ly)?|third(?:ly)?|then|"
+    r"finally|lastly|next)\b",
+    re.IGNORECASE,
+)
+# How deep into a paragraph an ordering word may sit and still count as
+# opening it ("Il y a d'abord…" places the marker a few words in).
+_SEQUENCE_MARKER_WINDOW = 40
+# One ordering word is prose; this many marked paragraphs make an enumeration.
+_MIN_SEQUENCED_PARAGRAPHS = 2
+
+
+def _iter_conversation_texts(history: Sequence[LLMMessage]) -> list[str]:
+    return [
+        message.content or ""
+        for message in history
+        if message.role in {Role.user, Role.assistant}
+        and not message.injected
+        and (message.content or "").strip()
+    ]
+
+
+def _list_points(history: Sequence[LLMMessage]) -> list[str]:
+    """Numbered or bulleted list points, in order, deduped.
+
+    When a conversation enumerates options or decisions ("1. …" / "- …"),
+    those points ARE the ideas — far better fallback material than whole
+    messages.
+    """
+    points: list[str] = []
+    seen: set[str] = set()
+    for text in _iter_conversation_texts(history):
+        for match in _LIST_POINT_RE.finditer(text):
+            point = _collapse(match.group(1))
+            key = point.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            points.append(point)
+    return points
+
+
+def _first_sentence(text: str) -> str:
+    match = re.search(r"[.!?](?:\s|$)", text)
+    return text[: match.end()].strip() if match else text
+
+
+def _sequenced_paragraphs(history: Sequence[LLMMessage]) -> list[str]:
+    """Prose enumerations: paragraphs opened by d'abord/ensuite/enfin & co.
+
+    A single ordering word is just prose; at least two marked paragraphs in
+    the same message are required before they count as an enumeration.
+    """
+    points: list[str] = []
+    seen: set[str] = set()
+    for text in _iter_conversation_texts(history):
+        paragraphs = [p.strip() for p in re.split(r"\n+", text) if p.strip()]
+        marked = [
+            p
+            for p in paragraphs
+            if _SEQUENCE_MARKER_RE.search(p[:_SEQUENCE_MARKER_WINDOW])
+        ]
+        if len(marked) < _MIN_SEQUENCED_PARAGRAPHS:
+            continue
+        for paragraph in marked:
+            collapsed = _collapse(paragraph)
+            key = collapsed[:80].lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            points.append(collapsed)
+    return points
+
+
+def _heuristic_ideas(history: Sequence[LLMMessage]) -> tuple[Idea, ...]:
+    """Ideas without a model, best source first.
+
+    List points beat prose enumerations beat raw user asks: each step down
+    trades precision for availability, and something always shows up.
+    """
+    if points := _list_points(history):
+        entries = [(text, text) for text in points[:MAX_IDEAS]]
+    elif paragraphs := _sequenced_paragraphs(history):
+        entries = [(_first_sentence(text), text) for text in paragraphs[:MAX_IDEAS]]
+    else:
+        entries = [
+            (f"{_HEURISTIC_TITLE_PREFIX}{text}", text)
+            for text in _user_requests(history)[-MAX_IDEAS:]
+        ]
+    return tuple(
+        Idea(
+            id=f"idea-{slot}",
+            title=_clip(title, _HEURISTIC_TITLE_CHARS),
+            detail=_clip(detail, _HEURISTIC_DETAIL_CHARS),
+        )
+        for slot, (title, detail) in enumerate(entries)
+    )
+
+
+def _heuristic_goal(history: Sequence[LLMMessage]) -> str:
+    """The opening request, but only when it reads as a goal.
+
+    A short first message ("fix the timeout bug") IS the goal. Clipping a
+    long prose message produces something that merely looks like one, so long
+    openings claim nothing — the UI then invites the user to state it (g),
+    which is honest instead of wrong.
+    """
+    requests = _user_requests(history)
+    if not requests or len(requests[0]) > _HEURISTIC_GOAL_CHARS:
+        return ""
+    return requests[0]
+
+
+def heuristic_proposal(
+    breakdown: ContextBreakdown,
+    history: Sequence[LLMMessage] = (),
+    *,
+    failure_reason: str = "",
+) -> TriageProposal:
+    """Suggestions without a model — mechanical rules over the breakdown.
+
+    The inspector promises suggestions every time it opens; when the model is
+    rate-limited or down, these rules keep that promise: file reads are
+    re-readable from disk, repeated calls supersede each other, and lone bulk
+    output is what compaction exists to reclaim. Ideas fall back to the user's
+    own requests. ``failed`` stays True so the status line still says the
+    model was unavailable.
+    """
+    actions = dict(TriageProposal.defaults(breakdown).actions)
+    reasons: dict[str, str] = {}
+    for item in breakdown.triageable_items:
+        if item.kind != "tool_result":
+            continue
+        if item.is_file_target:
+            actions[item.id] = "purge"
+            reasons[item.id] = "reproducible — re-readable from disk"
+        elif item.message_count > 1:
+            actions[item.id] = "purge"
+            reasons[item.id] = "duplicate calls, last one wins"
+        elif item.tokens >= _HEURISTIC_BULK_TOKENS:
+            actions[item.id] = "purge"
+            reasons[item.id] = "obsolete bulk output"
+
+    return TriageProposal(
+        actions,
+        reasons,
+        _heuristic_ideas(history),
+        _heuristic_goal(history),
+        failed=True,
+        failure_reason=failure_reason,
+    )
+
+
 async def propose_triage(
     breakdown: ContextBreakdown,
     *,
@@ -303,33 +518,50 @@ async def propose_triage(
 
     Sends a bounded digest rather than the live history: the inspector is a
     foreground screen the user is staring at, so a bounded, predictable request
-    beats a cache-friendly but unbounded one.
+    beats a cache-friendly but unbounded one. ``timeout`` is the total budget,
+    split across ``PROPOSAL_ATTEMPTS`` attempts; each retry halves the digest
+    so the request gets cheaper as time runs out. When every attempt fails the
+    offline heuristics answer instead — the screen always gets suggestions.
     """
     if not breakdown.triageable_items:
         return TriageProposal.defaults(breakdown)
 
-    digest = render_digest(history, max_tokens=DIGEST_MAX_TOKENS)
-    content = render_triage_request(breakdown)
-    if digest:
-        content += f"\n\n## Conversation\n{digest}"
+    per_attempt = timeout / PROPOSAL_ATTEMPTS
+    failure_reason = ""
+    for attempt in range(PROPOSAL_ATTEMPTS):
+        digest = render_digest(history, max_tokens=DIGEST_MAX_TOKENS // (2**attempt))
+        content = render_triage_request(breakdown)
+        if digest:
+            content += f"\n\n## Conversation\n{digest}"
 
-    try:
-        result = await asyncio.wait_for(
-            complete(
-                model=model,
-                messages=[LLMMessage(role=Role.user, content=content)],
-                tools=None,
-                tool_choice=None,
-                call_type="secondary_call",
-            ),
-            timeout=timeout,
-        )
-    except Exception as exc:  # advisory: degrade on failure or timeout
-        # Logged, not silent: degrading without a trace made the "Proposal
-        # unavailable" state impossible to diagnose from the outside.
-        logger.warning("Context triage proposal failed", exc_info=exc)
-        return TriageProposal.defaults(
-            breakdown, failed=True, failure_reason=_describe(exc)
-        )
+        try:
+            result = await asyncio.wait_for(
+                complete(
+                    model=model,
+                    messages=[LLMMessage(role=Role.user, content=content)],
+                    tools=None,
+                    tool_choice=None,
+                    call_type="secondary_call",
+                ),
+                timeout=per_attempt,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # advisory: degrade on failure or timeout
+            # Logged, not silent: degrading without a trace made the "Proposal
+            # unavailable" state impossible to diagnose from the outside.
+            logger.warning(
+                "Context triage proposal attempt %d/%d failed",
+                attempt + 1,
+                PROPOSAL_ATTEMPTS,
+                exc_info=exc,
+            )
+            failure_reason = _describe(exc, per_attempt)
+            continue
 
-    return parse_triage_response(result.message.content or "", breakdown)
+        proposal = parse_triage_response(result.message.content or "", breakdown)
+        if not proposal.failed:
+            return proposal
+        failure_reason = "unparseable reply"
+
+    return heuristic_proposal(breakdown, history, failure_reason=failure_reason)

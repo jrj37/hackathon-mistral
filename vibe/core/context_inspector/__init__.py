@@ -10,6 +10,7 @@ from vibe.core.context_inspector.breakdown import (
 from vibe.core.context_inspector.triage import (
     TRIAGE_ACTIONS,
     TriageAction,
+    heuristic_proposal,
     parse_triage_response,
     propose_triage,
     render_triage_request,
@@ -24,6 +25,7 @@ __all__ = [
     "TriagePlan",
     "build_breakdown",
     "build_plan",
+    "heuristic_proposal",
     "parse_triage_response",
     "propose_triage",
     "render_triage_request",

@@ -32,6 +32,7 @@ from vibe.core.types import (
     ToolCall,
     UserMessageEvent,
 )
+from vibe.core.utils.tokens import approx_token_count
 
 
 def make_config(
@@ -476,7 +477,13 @@ class TestCompactStatsHandling:
 
         await agent.compact()
 
-        assert agent.stats.context_tokens < context_before
+        # The counter is re-estimated from the compacted envelope so the UI
+        # shows the new size immediately (a mocked backend reports tiny fake
+        # usage, so the estimate is checked on its own terms, not against it).
+        expected = sum(approx_token_count(m.content or "") for m in agent.messages)
+        assert agent.stats.context_tokens == expected
+        assert agent.stats.context_tokens > 0
+        assert agent.stats.context_tokens != context_before
 
     @pytest.mark.asyncio
     async def test_compact_preserves_tool_call_stats(self) -> None:

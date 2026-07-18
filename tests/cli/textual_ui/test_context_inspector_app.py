@@ -106,11 +106,13 @@ async def test_customization_offers_tools_but_not_raw_messages():
 
 
 @pytest.mark.asyncio
-async def test_keys_change_the_action_and_update_the_projection():
+async def test_keys_change_the_action_and_mark_the_row():
     app = _Harness()
     async with app.run_test() as pilot:
         await pilot.pause()
-        before = str(app.inspector.query_one(".context-inspector-projection").render())
+        tool_item = next(
+            i for i in app.breakdown.triageable_items if i.kind == "tool_result"
+        )
 
         # Move to the bulky tool result and drop it.
         for _ in range(len(app.inspector._rows)):
@@ -126,9 +128,14 @@ async def test_keys_change_the_action_and_update_the_projection():
         await pilot.press("d")
         await pilot.pause()
 
-        after = str(app.inspector.query_one(".context-inspector-projection").render())
-        assert "removed" in after
-        assert before != after
+        assert app.inspector._actions[tool_item.id] == "purge"
+        marked = str(
+            app.inspector
+            .query(".context-inspector-row")
+            .nodes[app.inspector._selected]
+            .render()
+        )
+        assert "[x]" in marked
 
 
 @pytest.mark.asyncio
@@ -203,6 +210,36 @@ async def test_failed_proposal_is_reported_without_losing_the_screen():
         status = str(app.inspector.query_one(".context-inspector-status").render())
         assert "unavailable" in status
         assert len(app.inspector.query(".context-inspector-row")) > 0
+
+
+@pytest.mark.asyncio
+async def test_failed_proposal_with_heuristics_still_shows_suggestions():
+    """The offline fallback must render like a real proposal, plus a notice."""
+    app = _Harness()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        tool_item = next(
+            i for i in app.breakdown.triageable_items if i.kind == "tool_result"
+        )
+        app.inspector.apply_proposal(
+            TriageProposal(
+                actions={tool_item.id: "purge"},
+                reasons={tool_item.id: "duplicate calls"},
+                ideas=(
+                    Idea(id="idea-0", title="You asked: fix the bug", detail="fix"),
+                ),
+                failed=True,
+                failure_reason="timed out after 45s",
+            )
+        )
+        await pilot.pause()
+        await pilot.pause()
+
+        rendered = _rendered_rows(app)
+        assert any("Recommendations from Vibe" in r for r in rendered)
+        assert any("You asked: fix the bug" in r for r in rendered)
+        status = str(app.inspector.query_one(".context-inspector-status").render())
+        assert "unavailable" in status
 
 
 @pytest.mark.asyncio
@@ -520,7 +557,7 @@ async def test_after_line_closes_the_screen_with_the_projection():
             app.inspector.query_one(".context-inspector-projection").render()
         )
         assert projection.startswith("After compaction:")
-        assert "kept" in projection and "removed" in projection
+        assert "tokens" in projection
 
 
 @pytest.mark.asyncio

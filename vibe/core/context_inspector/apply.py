@@ -10,7 +10,12 @@ from vibe.core.context_inspector.breakdown import (
     message_key,
     message_tokens,
 )
-from vibe.core.context_inspector.triage import DEFAULT_ACTIONS, Idea, TriageAction
+from vibe.core.context_inspector.triage import (
+    DEFAULT_ACTIONS,
+    Idea,
+    TriageAction,
+    idea_bullet,
+)
 from vibe.core.types import LLMMessage, Role
 from vibe.core.utils.tokens import approx_token_count
 
@@ -51,7 +56,7 @@ def _render_kept_ideas(ideas: Sequence[Idea]) -> str:
         "treat them as settled and do not contradict or drop them.",
         "",
     ]
-    lines.extend(f"- {idea.title}: {idea.detail}" for idea in ideas)
+    lines.extend(idea_bullet(idea) for idea in ideas)
     return "\n".join(lines)
 
 

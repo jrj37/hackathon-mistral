@@ -37,7 +37,11 @@ from vibe.core.compaction.context import (
 )
 from vibe.core.config import AnyVibeConfig, ModelConfig, ProviderConfig, resolve_api_key
 from vibe.core.config.orchestrator_legacy import LegacyConfigOrchestrator
-from vibe.core.context_inspector.breakdown import ContextBreakdown, build_breakdown
+from vibe.core.context_inspector.breakdown import (
+    ContextBreakdown,
+    build_breakdown,
+    message_tokens,
+)
 from vibe.core.context_inspector.triage import TriageProposal, propose_triage
 from vibe.core.experiments import ExperimentManager
 from vibe.core.experiments.client import RemoteEvalClient
@@ -2454,9 +2458,11 @@ class AgentLoop(AgentLoopHooksMixin):  # noqa: PLR0904
         self._compaction_undo = None
         tail = list(self.messages)[2:]
         self.messages.reset(snapshot + tail)
-        # Real context size is unknown without an API call; the next LLM turn
-        # recomputes it from actual usage, exactly as after a compaction.
-        self.stats.context_tokens = 0
+        # Estimated so the status bar reflects the restored size right away;
+        # the next LLM turn replaces the estimate with actual usage.
+        self.stats.context_tokens = sum(
+            message_tokens(message) for message in self.messages
+        )
         await self._save_messages()
         return len(snapshot)
 

@@ -131,7 +131,9 @@ async def test_primary_success_resets_to_envelope() -> None:
         "oldest ask",
         "newest ask",
     ]
-    assert stats.context_tokens == 0
+    # Estimated from the envelope, not zeroed: the status bar must reflect the
+    # compacted size immediately instead of showing 0 until the next turn.
+    assert 0 < stats.context_tokens < 1_000
 
 
 @pytest.mark.asyncio

@@ -246,7 +246,9 @@ class ContextInspectorApp(VimNavigationMixin, Vertical):
         return groups
 
     def _recommendation_rows(self) -> list[_Row]:
-        if self._proposal_pending or self._proposal_failed:
+        # Failed proposals still carry offline heuristic bundles — only the
+        # pending state has nothing to recommend yet.
+        if self._proposal_pending:
             return []
         rows = []
         if self._rec_summarize_ids:
@@ -307,20 +309,22 @@ class ContextInspectorApp(VimNavigationMixin, Vertical):
         self._proposal_pending = False
         self._proposal_failed = proposal.failed
         self._failure_reason = proposal.failure_reason
-        if not proposal.failed:
-            self._actions.update(proposal.actions)
-            self._reasons = dict(proposal.reasons)
-            # Bundle by the *effective* action, not just what the proposal
-            # named: items the model stayed silent about still default to
-            # summarize, and the user needs to see that cost too.
-            self._rec_summarize_ids = tuple(
-                item.id
-                for item in self._items
-                if self._actions.get(item.id, "summarize") == "summarize"
-            )
-            self._rec_remove_ids = tuple(
-                item.id for item in self._items if self._actions.get(item.id) == "purge"
-            )
+        # Applied even when the model call failed: the fallback proposal
+        # carries offline heuristic suggestions, and the screen's promise is
+        # that suggestions always show up.
+        self._actions.update(proposal.actions)
+        self._reasons = dict(proposal.reasons)
+        # Bundle by the *effective* action, not just what the proposal
+        # named: items the model stayed silent about still default to
+        # summarize, and the user needs to see that cost too.
+        self._rec_summarize_ids = tuple(
+            item.id
+            for item in self._items
+            if self._actions.get(item.id, "summarize") == "summarize"
+        )
+        self._rec_remove_ids = tuple(
+            item.id for item in self._items if self._actions.get(item.id) == "purge"
+        )
         if proposal.goal and not self._goal_edited:
             self._goal = proposal.goal
         self._ideas = list(proposal.ideas)
@@ -390,7 +394,7 @@ class ContextInspectorApp(VimNavigationMixin, Vertical):
             # The user stated the goal themselves; nothing outranks that.
             text = f'Goal — "{self._goal}"  (g to edit)'
             if self._proposal_failed:
-                text += "  [proposal unavailable — defaults applied]"
+                text += "  [model unavailable — offline suggestions]"
         elif self._proposal_pending:
             text = (
                 "Vibe: what is your goal? — inferring from the conversation…  "
@@ -399,9 +403,9 @@ class ContextInspectorApp(VimNavigationMixin, Vertical):
         elif self._goal:
             text = f'Vibe: is your goal — "{self._goal}"?  (g to edit)'
             if self._proposal_failed:
-                text += "  [proposal unavailable — defaults applied]"
+                text += "  [model unavailable — offline suggestions]"
         elif self._proposal_failed:
-            text = "Proposal unavailable — defaults applied, choose freely."
+            text = "Model unavailable — offline suggestions applied, adjust freely."
             if self._failure_reason:
                 text += f"  [{self._failure_reason}]"
         else:
@@ -523,8 +527,6 @@ class ContextInspectorApp(VimNavigationMixin, Vertical):
         self._projection_widget.update(
             f"After compaction: ~{_format_tokens(self._breakdown.total_tokens)} → "
             f"~{_format_tokens(after)} tokens  "
-            f"(kept {_format_tokens(plan.preserved_tokens)}, "
-            f"removed {_format_tokens(plan.purged_tokens)})  "
             "· reversible — context undo"
         )
 

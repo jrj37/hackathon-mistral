@@ -116,7 +116,27 @@ the digest is capped at 6k tokens, the model is told to list only items whose
 action differs from the defaults (omission = default), and ideas are capped at
 4 — in the prompt and again in the parser. The reply size was the real driver
 of the old 45s timeouts (the backend was still generating when the deadline
-hit); the deadline itself is now 90s as margin, not as the fix.
+hit). The 90s budget is now split into two attempts (the Mistral SDK retries
+429s internally with backoff, so one long deadline just died mid-backoff);
+the second attempt halves the digest.
+
+**Suggestions are guaranteed.** When every model attempt fails, an offline
+heuristic proposal stands in — mechanical rules over the breakdown: file-read
+tool results are proposed for removal (*reproducible* — re-readable from
+disk), repeated calls to the same tool/target (*duplicate*), and lone bulk
+output over 1k tokens (*obsolete*). Ideas prefer numbered points stated in
+the conversation ("1. …, 2. …, 3. …" enumerations are the ideas), falling
+back to the user's own recent requests ("You asked: …"), capped at 4 either
+way; the goal falls back to the opening request.
+
+**The status-bar counter never lies at 0.** Compaction (and undo) used to
+zero `stats.context_tokens` until the next API call reported real usage —
+reading as "0/200k (0%)" right after a compaction visibly kept material. Both
+paths now set an `approx_token_count` estimate of the live message list,
+replaced by real usage on the next turn.
+The proposal keeps `failed=True` so the status line says the model was
+unavailable, but the screen renders recommendations and ideas exactly as if a
+proposal had arrived — the inspector never opens empty-handed.
 
 ## Architecture
 
