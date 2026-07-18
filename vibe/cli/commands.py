@@ -96,6 +96,11 @@ class CommandRegistry:
                 description="Compact conversation history by summarizing. Optionally pass instructions to guide the summary",
                 handler="_compact_history",
             ),
+            "context": Command(
+                aliases=frozenset(["/context"]),
+                description="Review your goal and Vibe's recommendations, customize what to remove, then compact — /context undo reverts",
+                handler="_show_context_inspector",
+            ),
             "exit": Command(
                 aliases=frozenset(["/exit", "exit", "quit", ":q", ":quit"]),
                 description="Exit the application",

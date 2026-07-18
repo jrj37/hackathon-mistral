@@ -37,6 +37,12 @@ from vibe.core.compaction.context import (
 )
 from vibe.core.config import AnyVibeConfig, ModelConfig, ProviderConfig, resolve_api_key
 from vibe.core.config.orchestrator_legacy import LegacyConfigOrchestrator
+from vibe.core.context_inspector.breakdown import (
+    ContextBreakdown,
+    build_breakdown,
+    message_tokens,
+)
+from vibe.core.context_inspector.triage import TriageProposal, propose_triage
 from vibe.core.experiments import ExperimentManager
 from vibe.core.experiments.client import RemoteEvalClient
 from vibe.core.experiments.session import (
@@ -72,6 +78,7 @@ from vibe.core.middleware import (
     make_plan_agent_reminder,
 )
 from vibe.core.plan_session import PlanSession
+from vibe.core.prompts import UtilityPrompt
 from vibe.core.review import ReviewManager
 from vibe.core.rewind import RewindManager
 from vibe.core.scratchpad import init_scratchpad
@@ -2380,19 +2387,84 @@ class AgentLoop(AgentLoopHooksMixin):  # noqa: PLR0904
         self.tool_manager.reset_all()
         await self._reset_session(keep_parent=False)
 
+    def build_context_breakdown(self) -> ContextBreakdown:
+        """Mechanical view of what currently fills the context. No model call.
+
+        Deliberately undecorated and synchronous: ``/context`` renders it before
+        awaiting anything, so the inspector is on screen instantly.
+        """
+        return build_breakdown(
+            list(self.messages),
+            summary_prefix=UtilityPrompt.COMPACT_SUMMARY_PREFIX.read(),
+        )
+
     @requires_init
-    async def compact(self, extra_instructions: str = "") -> str:
+    async def propose_context_triage(
+        self, breakdown: ContextBreakdown
+    ) -> TriageProposal:
+        """Ask the model which items to keep. Advisory — never raises."""
+        return await propose_triage(
+            breakdown,
+            complete=self._complete,
+            model=self.config.get_compaction_model(),
+            history=list(self.messages),
+        )
+
+    # Snapshot of the history the last compaction replaced. Held so the
+    # operation stays reversible: ``undo_compaction`` (surfaced as
+    # ``/context undo``) restores it.
+    _compaction_undo: list[LLMMessage] | None = None
+
+    @requires_init
+    async def compact(
+        self,
+        extra_instructions: str = "",
+        *,
+        purge_keys: frozenset[str] | None = None,
+        preserve_messages: Sequence[LLMMessage] = (),
+    ) -> str:
         # Summary generation + envelope + session reset live in the manager; the
         # loop keeps the surrounding lifecycle (clean history, save, middleware).
         try:
             self._clean_message_history()
             await self._save_messages()
-            summary = await self.compaction_manager.compact(extra_instructions)
+            snapshot = list(self.messages)
+            summary = await self.compaction_manager.compact(
+                extra_instructions,
+                purge_keys=purge_keys,
+                preserve_messages=preserve_messages,
+            )
+            # Only a compaction that actually replaced the history is undoable;
+            # a failure above leaves the messages (and any prior snapshot) alone.
+            self._compaction_undo = snapshot
             self.middleware_pipeline.reset(reset_reason=ResetReason.COMPACT)
             return summary
         except Exception:
             await self._save_messages()
             raise
+
+    async def undo_compaction(self) -> int | None:
+        """Restore the history the last compaction replaced.
+
+        The compaction envelope occupies slots 0-1 (``[system, envelope]``);
+        anything appended afterwards is a new turn and is kept, spliced after
+        the restored history. The post-compaction session id is kept — only the
+        messages travel back. Returns the number of messages restored, or
+        ``None`` when no compaction has run.
+        """
+        snapshot = self._compaction_undo
+        if snapshot is None:
+            return None
+        self._compaction_undo = None
+        tail = list(self.messages)[2:]
+        self.messages.reset(snapshot + tail)
+        # Estimated so the status bar reflects the restored size right away;
+        # the next LLM turn replaces the estimate with actual usage.
+        self.stats.context_tokens = sum(
+            message_tokens(message) for message in self.messages
+        )
+        await self._save_messages()
+        return len(snapshot)
 
     async def _request_clear_context(self) -> None:
         """Signal that the context should be cleared at the next turn boundary.

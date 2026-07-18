@@ -5,6 +5,7 @@ import codecs
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum, auto
 import gc
 import os
@@ -89,6 +90,7 @@ from vibe.cli.textual_ui.widgets.chat_input.text_area import ChatTextArea
 from vibe.cli.textual_ui.widgets.collapsible import CollapsibleSection
 from vibe.cli.textual_ui.widgets.compact import CompactMessage
 from vibe.cli.textual_ui.widgets.config_app import ConfigApp
+from vibe.cli.textual_ui.widgets.context_inspector_app import ContextInspectorApp
 from vibe.cli.textual_ui.widgets.context_progress import ContextProgress, TokenState
 from vibe.cli.textual_ui.widgets.debug_console import DebugConsole
 from vibe.cli.textual_ui.widgets.feedback_bar import FeedbackBar
@@ -181,6 +183,15 @@ from vibe.core.autocompletion.path_prompt import (
 from vibe.core.autocompletion.path_prompt_adapter import extract_image_resources
 from vibe.core.config import DEFAULT_THEME, AnyVibeConfig, ModelConfig
 from vibe.core.config.patch import escape_json_pointer_token
+from vibe.core.context_inspector.apply import TriagePlan, build_plan
+from vibe.core.context_inspector.breakdown import ContextBreakdown
+from vibe.core.context_inspector.context_file import (
+    CONTEXT_FILE_NAME,
+    ContextFileRequest,
+    append_section,
+    render_section,
+)
+from vibe.core.context_inspector.triage import heuristic_proposal
 from vibe.core.data_retention import DATA_RETENTION_MESSAGE
 from vibe.core.hooks.models import HookStartEvent
 from vibe.core.log_reader import LogReader
@@ -322,6 +333,7 @@ class BottomApp(StrEnum):
     Approval = auto()
     Config = auto()
     ConnectorAuth = auto()
+    ContextInspector = auto()
     Input = auto()
     MCP = auto()
     MCPOAuth = auto()
@@ -465,6 +477,9 @@ class VibeApp(App):  # noqa: PLR0904
     ENABLE_COMMAND_PALETTE = False
     CSS_PATH = "app.tcss"
     PAUSE_GC_ON_SCROLL: ClassVar[bool] = True
+
+    # Set only while the /context inspector waits on its (advisory) proposal.
+    _context_triage_task: asyncio.Task | None = None
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "interrupt_or_quit", "Quit", show=False),
@@ -3370,18 +3385,180 @@ class VibeApp(App):  # noqa: PLR0904
             self._run_compact(compact_msg, old_session_id, cmd_args.strip())
         )
 
+    async def _show_context_inspector(self, cmd_args: str = "", **kwargs: Any) -> None:
+        if self._agent_running:
+            await self._mount_and_scroll(
+                ErrorMessage(
+                    "Cannot inspect the context while the agent is running.",
+                    collapsed=self._tools_collapsed,
+                )
+            )
+            return
+
+        if cmd_args.strip().lower() == "undo":
+            await self._undo_context_compaction()
+            return
+
+        if len(self.agent_loop.messages) <= 1:
+            await self._mount_and_scroll(
+                ErrorMessage(
+                    "No conversation history to inspect yet.",
+                    collapsed=self._tools_collapsed,
+                )
+            )
+            return
+
+        breakdown = self.agent_loop.build_context_breakdown()
+        inspector = ContextInspectorApp(
+            breakdown,
+            list(self.agent_loop.messages),
+            context_limit=self.config.get_active_model().auto_compact_threshold,
+        )
+        await self._switch_from_input(inspector)
+        # The proposal is advisory and can be slow: the screen is already usable.
+        self._context_triage_task = asyncio.create_task(
+            self._load_triage_proposal(inspector, breakdown)
+        )
+
+    async def _undo_context_compaction(self) -> None:
+        """Restore the pre-compaction history — the reversibility guarantee."""
+        restored = await self.agent_loop.undo_compaction()
+        if restored is None:
+            await self._mount_and_scroll(
+                ErrorMessage(
+                    "Nothing to undo — no compaction has run in this session.",
+                    collapsed=self._tools_collapsed,
+                )
+            )
+            return
+        await self._mount_and_scroll(
+            UserCommandMessage(
+                f"Compaction undone — {restored} messages restored to the context."
+            )
+        )
+
+    async def _load_triage_proposal(
+        self, inspector: ContextInspectorApp, breakdown: ContextBreakdown
+    ) -> None:
+        # This runs detached, so an escaping exception would be swallowed by
+        # asyncio and leave the screen stuck on "Asking Mistral…" forever. The
+        # screen must always resolve to either a proposal or a stated failure.
+        try:
+            proposal = await self.agent_loop.propose_context_triage(breakdown)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Context inspector triage task failed", exc_info=exc)
+            # Even the unexpected-crash path keeps the suggestions promise:
+            # offline heuristics stand in for the model.
+            proposal = heuristic_proposal(
+                breakdown,
+                list(self.agent_loop.messages),
+                failure_reason=type(exc).__name__,
+            )
+        if inspector.is_mounted:
+            inspector.apply_proposal(proposal)
+
+    def _cancel_context_triage_task(self) -> None:
+        task = self._context_triage_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._context_triage_task = None
+
+    async def on_context_inspector_app_cancel(
+        self, message: ContextInspectorApp.Cancel
+    ) -> None:
+        self._cancel_context_triage_task()
+        await self._switch_to_input_app()
+
+    async def on_context_inspector_app_apply(
+        self, message: ContextInspectorApp.Apply
+    ) -> None:
+        self._cancel_context_triage_task()
+        breakdown = self.agent_loop.build_context_breakdown()
+        plan = build_plan(
+            breakdown,
+            message.actions,
+            list(self.agent_loop.messages),
+            message.kept_ideas,
+            goal=message.goal,
+        )
+        await self._switch_to_input_app()
+
+        if not self.event_handler:
+            return
+
+        old_session_id = self.agent_loop.session_id
+        compact_msg = CompactMessage()
+        self.event_handler.current_compact = compact_msg
+        await self._mount_and_scroll(compact_msg)
+        # The summary is only known once compaction ran, so the file is written
+        # from inside _run_compact rather than here.
+        context_file = (
+            ContextFileRequest(goal=message.goal, ideas=tuple(message.kept_ideas))
+            if message.save_context_md
+            else None
+        )
+        self._agent_task = asyncio.create_task(
+            self._run_compact(
+                compact_msg, old_session_id, plan=plan, context_file=context_file
+            )
+        )
+
+    async def _write_context_file(
+        self, request: ContextFileRequest, summary: str
+    ) -> None:
+        """Append the compacted context to CONTEXT.md, reporting either way.
+
+        The compaction has already succeeded by the time this runs, so a write
+        failure is reported and nothing else — it must not present the
+        compaction as failed.
+        """
+        path = Path.cwd() / CONTEXT_FILE_NAME
+        try:
+            append_section(
+                path,
+                render_section(request.goal, request.ideas, summary, datetime.now()),
+            )
+        except OSError as exc:
+            logger.warning("Could not write %s", path, exc_info=exc)
+            await self._mount_and_scroll(
+                ErrorMessage(
+                    f"Compaction succeeded, but {CONTEXT_FILE_NAME} could not be "
+                    f"written: {exc}",
+                    collapsed=self._tools_collapsed,
+                )
+            )
+            return
+        await self._mount_and_scroll(
+            UserCommandMessage(f"Compacted context saved to {path}")
+        )
+
     async def _run_compact(
         self,
         compact_msg: CompactMessage,
         old_session_id: str,
         extra_instructions: str = "",
+        plan: TriagePlan | None = None,
+        context_file: ContextFileRequest | None = None,
     ) -> None:
         self._agent_running = True
         try:
-            await self.agent_loop.compact(extra_instructions=extra_instructions)
+            instructions = extra_instructions
+            if plan and plan.summary_instructions:
+                instructions = "\n\n".join(
+                    part for part in (instructions, plan.summary_instructions) if part
+                )
+            summary = await self.agent_loop.compact(
+                extra_instructions=instructions,
+                purge_keys=plan.purge_keys if plan else None,
+                preserve_messages=plan.preserve_messages if plan else (),
+            )
             compact_msg.set_complete(
                 old_session_id=old_session_id, new_session_id=self.agent_loop.session_id
             )
+            if context_file is not None:
+                await self._write_context_file(context_file, summary)
 
         except asyncio.CancelledError:
             compact_msg.set_error("Compaction interrupted")
@@ -3611,6 +3788,7 @@ class VibeApp(App):  # noqa: PLR0904
             BottomApp.ConnectorAuth: _get_connector_auth_app_class(),
             BottomApp.MCPOAuth: _get_mcp_oauth_app_class(),
             BottomApp.Rewind: RewindApp,
+            BottomApp.ContextInspector: ContextInspectorApp,
             BottomApp.Voice: VoiceApp,
         }
         try:
@@ -3625,6 +3803,15 @@ class VibeApp(App):  # noqa: PLR0904
         try:
             config_app = self.query_one(ConfigApp)
             config_app.action_close()
+        except Exception:
+            pass
+        self._last_escape_time = None
+
+    def _handle_context_inspector_app_escape(self) -> None:
+        # The app's escape binding is priority=True, so the widget's own escape
+        # never fires; dismissal has to be routed from here.
+        try:
+            self.query_one(ContextInspectorApp).action_cancel()
         except Exception:
             pass
         self._last_escape_time = None
@@ -3970,6 +4157,7 @@ class VibeApp(App):  # noqa: PLR0904
                 self._handle_vibe_code_project_picker_app_escape
             ),
             BottomApp.SessionPicker: self._handle_session_picker_app_escape,
+            BottomApp.ContextInspector: self._handle_context_inspector_app_escape,
         }
 
         if handler := handlers.get(self._current_bottom_app):
