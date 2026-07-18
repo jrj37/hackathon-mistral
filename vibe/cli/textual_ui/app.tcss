@@ -1866,6 +1866,73 @@ FeedbackBar {
     }
 }
 
+#contextinspector-app {
+    width: 100%;
+    height: auto;
+    max-height: 24;
+    background: transparent;
+    border: solid $foreground-muted;
+    padding: 0 1;
+    margin: 0;
+}
+
+#context-inspector-rows {
+    width: 100%;
+    height: auto;
+    max-height: 12;
+}
+
+.context-inspector-summary {
+    height: auto;
+    text-style: bold;
+    color: $primary;
+}
+
+.context-inspector-status {
+    height: auto;
+    color: $text-muted;
+
+    &:ansi {
+        text-style: dim;
+    }
+}
+
+.context-inspector-row {
+    height: auto;
+    color: $foreground;
+}
+
+.context-inspector-keep {
+    color: $success;
+}
+
+.context-inspector-summarize {
+    color: $foreground;
+}
+
+.context-inspector-drop {
+    color: $text-muted;
+}
+
+.context-inspector-selected {
+    text-style: bold reverse;
+}
+
+.context-inspector-footer {
+    height: auto;
+    text-style: bold;
+    color: $secondary;
+}
+
+.context-inspector-help {
+    height: auto;
+    color: $text-muted;
+
+    &:ansi {
+        text-style: dim;
+    }
+}
+
 #feedback-text {
     width: auto;
     height: auto;

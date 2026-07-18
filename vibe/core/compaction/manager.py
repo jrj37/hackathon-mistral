@@ -9,6 +9,7 @@ from vibe.core.compaction.context import (
     extract_summary,
     render_compaction_context,
 )
+from vibe.core.context_inspector.apply import apply_purge
 from vibe.core.prompts import UtilityPrompt
 from vibe.core.types import ContextTooLongError, LLMMessage, Role
 
@@ -85,9 +86,27 @@ class CompactionManager:
         self._telemetry = telemetry_client
         self._session_ids = session_ids
 
-    async def compact(self, extra_instructions: str = "") -> str:
+    async def compact(
+        self,
+        extra_instructions: str = "",
+        *,
+        purge_keys: frozenset[str] | None = None,
+        preserve_messages: Sequence[LLMMessage] = (),
+    ) -> str:
+        """Summarize the conversation into a compact-context envelope.
+
+        ``purge_keys`` drops the named messages from the snapshot *before* the
+        summarizer sees them — a mechanical, model-free reclaim that keeps bulk
+        tool output from being paid for twice. Keys rather than positions
+        because the list may have shifted since the user chose.
+        ``preserve_messages`` are copied into the envelope untouched. Both
+        default to empty, which is exactly the behaviour before context triage
+        existed.
+        """
         summary_prefix = UtilityPrompt.COMPACT_SUMMARY_PREFIX.read()
-        snapshot = list(self._messages)
+        live_snapshot = list(self._messages)
+        system_message = live_snapshot[0]
+        snapshot = apply_purge(live_snapshot, purge_keys or frozenset())
         prior_user_messages = collect_prior_user_messages(snapshot, summary_prefix)
 
         summary = await self._summarize(snapshot, extra_instructions)
@@ -95,10 +114,11 @@ class CompactionManager:
             # _summarize already reported the failure; substitute a placeholder.
             summary = "(no summary available)"
 
-        system_message = snapshot[0]
         envelope = LLMMessage(
             role=Role.user,
-            content=render_compaction_context(prior_user_messages, summary),
+            content=render_compaction_context(
+                prior_user_messages, summary, preserve_messages
+            ),
             injected=True,
         )
         self._messages.reset([system_message, envelope])

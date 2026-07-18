@@ -12,6 +12,8 @@ _PREVIOUS_USER_MESSAGES_OPEN = "<previous_user_messages>"
 _PREVIOUS_USER_MESSAGES_CLOSE = "</previous_user_messages>"
 _COMPACTION_SUMMARY_OPEN = "<compaction_summary>"
 _COMPACTION_SUMMARY_CLOSE = "</compaction_summary>"
+_PRESERVED_CONTEXT_OPEN = "<preserved_context>"
+_PRESERVED_CONTEXT_CLOSE = "</preserved_context>"
 _PREVIOUS_USER_MESSAGE_OPEN = "<previous_user_message>"
 _PREVIOUS_USER_MESSAGE_CLOSE = "</previous_user_message>"
 _RESERVED_PREVIOUS_USER_MESSAGE_TAGS = (
@@ -60,7 +62,9 @@ def drop_oldest_round(messages: Sequence[LLMMessage]) -> list[LLMMessage] | None
 
 
 def render_compaction_context(
-    previous_user_messages: Sequence[LLMMessage], summary: str
+    previous_user_messages: Sequence[LLMMessage],
+    summary: str,
+    preserved_messages: Sequence[LLMMessage] = (),
 ) -> str:
     lines = [
         "You are continuing a trajectory after a context compaction.",
@@ -75,8 +79,22 @@ def render_compaction_context(
         lines.append(
             f"{_PREVIOUS_USER_MESSAGE_OPEN}\n{content}\n{_PREVIOUS_USER_MESSAGE_CLOSE}"
         )
+    lines.append(_PREVIOUS_USER_MESSAGES_CLOSE)
+
+    if preserved_messages:
+        lines.extend([
+            "",
+            "The user explicitly chose to keep the following material verbatim. "
+            "Treat it as authoritative — it was kept because summarizing it "
+            "would lose something that matters.",
+            "",
+            _PRESERVED_CONTEXT_OPEN,
+        ])
+        for message in preserved_messages:
+            lines.append(escape(message.content or "", quote=False))
+        lines.append(_PRESERVED_CONTEXT_CLOSE)
+
     lines.extend([
-        _PREVIOUS_USER_MESSAGES_CLOSE,
         "",
         "Here is a summary of what has happened so far:",
         "",
