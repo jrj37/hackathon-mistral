@@ -2406,6 +2406,11 @@ class AgentLoop(AgentLoopHooksMixin):  # noqa: PLR0904
             history=list(self.messages),
         )
 
+    # Snapshot of the history the last compaction replaced. Held so the
+    # operation stays reversible: ``undo_compaction`` (surfaced as
+    # ``/context undo``) restores it.
+    _compaction_undo: list[LLMMessage] | None = None
+
     @requires_init
     async def compact(
         self,
@@ -2419,16 +2424,41 @@ class AgentLoop(AgentLoopHooksMixin):  # noqa: PLR0904
         try:
             self._clean_message_history()
             await self._save_messages()
+            snapshot = list(self.messages)
             summary = await self.compaction_manager.compact(
                 extra_instructions,
                 purge_keys=purge_keys,
                 preserve_messages=preserve_messages,
             )
+            # Only a compaction that actually replaced the history is undoable;
+            # a failure above leaves the messages (and any prior snapshot) alone.
+            self._compaction_undo = snapshot
             self.middleware_pipeline.reset(reset_reason=ResetReason.COMPACT)
             return summary
         except Exception:
             await self._save_messages()
             raise
+
+    async def undo_compaction(self) -> int | None:
+        """Restore the history the last compaction replaced.
+
+        The compaction envelope occupies slots 0-1 (``[system, envelope]``);
+        anything appended afterwards is a new turn and is kept, spliced after
+        the restored history. The post-compaction session id is kept — only the
+        messages travel back. Returns the number of messages restored, or
+        ``None`` when no compaction has run.
+        """
+        snapshot = self._compaction_undo
+        if snapshot is None:
+            return None
+        self._compaction_undo = None
+        tail = list(self.messages)[2:]
+        self.messages.reset(snapshot + tail)
+        # Real context size is unknown without an API call; the next LLM turn
+        # recomputes it from actual usage, exactly as after a compaction.
+        self.stats.context_tokens = 0
+        await self._save_messages()
+        return len(snapshot)
 
     async def _request_clear_context(self) -> None:
         """Signal that the context should be cleared at the next turn boundary.

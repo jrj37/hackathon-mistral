@@ -127,6 +127,41 @@ async def test_propose_triage_returns_parsed_actions():
     assert proposal.actions[tool_item.id] == "purge"
 
 
+# ---- goal ----------------------------------------------------------
+
+
+def test_goal_is_parsed_from_the_response():
+    payload = json.dumps({"goal": "Plan the weekend: hotel, places, food", "items": []})
+    proposal = parse_triage_response(payload, _breakdown())
+
+    assert proposal.goal == "Plan the weekend: hotel, places, food"
+    assert proposal.failed is False
+
+
+def test_missing_goal_is_empty_not_a_failure():
+    proposal = parse_triage_response(json.dumps({"items": []}), _breakdown())
+    assert proposal.goal == ""
+    assert proposal.failed is False
+
+
+def test_goal_survives_a_broken_items_block():
+    """The goal and the items parse independently, like ideas do."""
+    payload = json.dumps({"goal": "ship the feature", "items": "not a list"})
+    proposal = parse_triage_response(payload, _breakdown())
+
+    assert proposal.goal == "ship the feature"
+    assert proposal.failed is False
+
+
+def test_non_string_goal_is_ignored():
+    payload = json.dumps({"goal": 42, "items": []})
+    assert parse_triage_response(payload, _breakdown()).goal == ""
+
+
+def test_request_asks_for_the_goal():
+    assert "GOAL" in render_triage_request(_breakdown())
+
+
 # ---- digest and resilience ------------------------------------------
 
 

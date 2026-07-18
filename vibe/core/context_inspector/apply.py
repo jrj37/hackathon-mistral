@@ -63,13 +63,27 @@ def _render_idea_instructions(ideas: Sequence[Idea]) -> str:
     )
 
 
+def _render_goal_instructions(goal: str) -> str:
+    return (
+        f"The user confirmed their goal for this session: {goal} "
+        "Organize the summary around that goal and keep everything needed to "
+        "pursue it."
+    )
+
+
 def build_plan(
     breakdown: ContextBreakdown,
     actions: Mapping[str, TriageAction],
     messages: Sequence[LLMMessage],
     kept_ideas: Sequence[Idea] = (),
+    *,
+    goal: str = "",
 ) -> TriagePlan:
-    """Turn per-item actions and kept ideas into concrete compaction inputs.
+    """Turn per-item actions, kept ideas, and the goal into compaction inputs.
+
+    ``goal`` is the user-confirmed session goal; it steers the summarizer but
+    guarantees nothing by itself — the guarantees are the verbatim copies and
+    the mechanical purge.
 
     Kept ideas get both belt and braces: their text is copied into the envelope
     verbatim, and the summarizer is instructed to cover them. The verbatim copy
@@ -108,15 +122,21 @@ def build_plan(
         preserve.append(_preserved_message("Ideas you chose to keep", ideas_text))
         preserved_tokens += approx_token_count(ideas_text)
 
+    instruction_parts = [
+        part
+        for part in (
+            _render_goal_instructions(goal.strip()) if goal.strip() else "",
+            _render_idea_instructions(kept_ideas) if kept_ideas else "",
+        )
+        if part
+    ]
     return TriagePlan(
         purge_keys=frozenset(purge_keys),
         preserve_messages=tuple(preserve),
         purged_tokens=purged_tokens,
         preserved_tokens=preserved_tokens,
         summarized_tokens=summarized_tokens,
-        summary_instructions=(
-            _render_idea_instructions(kept_ideas) if kept_ideas else ""
-        ),
+        summary_instructions="\n\n".join(instruction_parts),
     )
 
 

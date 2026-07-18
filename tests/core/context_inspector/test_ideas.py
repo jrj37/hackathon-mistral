@@ -86,6 +86,18 @@ def test_broken_items_block_still_yields_ideas():
     assert proposal.failed is False
 
 
+def test_ideas_are_capped_at_four():
+    """The prompt asks for at most 4; a chatty model must not overflow the UI."""
+    payload = json.dumps({
+        "items": [],
+        "ideas": [{"title": f"t{n}", "detail": f"detail {n}"} for n in range(9)],
+    })
+    ideas = parse_triage_response(payload, _breakdown()).ideas
+
+    assert len(ideas) == 4
+    assert [i.title for i in ideas] == ["t0", "t1", "t2", "t3"]
+
+
 def test_missing_ideas_block_is_not_a_failure():
     payload = json.dumps({"items": []})
     proposal = parse_triage_response(payload, _breakdown())
@@ -115,6 +127,25 @@ def test_no_kept_ideas_leaves_the_summary_instructions_empty():
     plan = build_plan(_breakdown(), {}, _messages(), [])
     assert plan.summary_instructions == ""
     assert plan.preserve_messages == ()
+
+
+def test_goal_reaches_the_summary_instructions():
+    plan = build_plan(_breakdown(), {}, _messages(), goal="improve /context UX")
+
+    assert "improve /context UX" in plan.summary_instructions
+    assert plan.has_changes is True
+
+
+def test_goal_and_kept_ideas_share_the_summary_instructions():
+    plan = build_plan(_breakdown(), {}, _messages(), [_idea(1)], goal="ship /context")
+
+    assert "ship /context" in plan.summary_instructions
+    assert "Improve feature 1" in plan.summary_instructions
+
+
+def test_blank_goal_adds_no_instructions():
+    plan = build_plan(_breakdown(), {}, _messages(), goal="   ")
+    assert plan.summary_instructions == ""
 
 
 def test_multiple_ideas_are_all_carried():

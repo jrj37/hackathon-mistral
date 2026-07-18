@@ -22,23 +22,45 @@ Two consequences fall out of that gap:
 
 ## Approach
 
-`/context` opens a bottom-panel screen with two sections, answering two
-different questions.
+`/context` opens a bottom-panel screen with three layers, top to bottom,
+mirroring how the user actually decides:
 
-**Ideas — "what must survive".** Mistral extracts the decisions, plans,
-constraints, and proposed improvements the conversation produced, each written
-as a self-contained sentence. The user multi-selects which ones to carry
-forward (`Space` toggles, `a`/`n` select all or none). A kept idea is copied
-into the envelope verbatim *and* named in the summarizer's instructions — the
-verbatim copy is the guarantee, the instruction only improves the prose around
-it.
+**Goal — "is this what you're doing?".** The triage call also infers the
+session goal (one sentence, constraints included) and the screen shows it back
+as a question: `Vibe: is your goal — "…"?`. `g` opens an inline editor; a
+user-stated goal outranks the inferred one and is passed to the summarizer as
+an instruction ("organize the summary around this goal"). Everything below is
+judged against that goal.
 
-Structural rows alone turned out to be too thin in practice: "Your message",
-"Assistant reply" tells the user nothing about what they would lose. Ideas
-restore the semantic layer.
+**Recommendations from Vibe — the two aggregate moves.** The proposal's
+per-item actions are bundled into two one-line recommendations, each with the
+tokens it frees:
 
-**Items — "where did the tokens go".** The structural breakdown, where bulk
-tool output gets dropped. Three actions per item:
+- `[x] Summarize — fold N items into the summary   -X tokens`
+- `[x] Remove — M items (duplicate, obsolete, reproducible)   -Y tokens`
+
+`Space` accepts or declines a bundle wholesale. Declining steps one level of
+caution up: a declined *remove* demotes to summarize, a declined *summarize*
+promotes to verbatim. Overriding a single item below turns the bundle's mark
+into `[~]`. The remove line names its justification with the words the model
+was asked to prefer — duplicate, obsolete, reproducible — because the user
+decides from that one word.
+
+**Customization — "what do YOU want to remove?".** The per-item layer,
+grouped as the user thinks of the material: **Files** (tool results targeting
+a path), **Ideas**, **Tools** (other tool output). Messages are deliberately
+absent — the conversation is what the summary is made of, so triaging it line
+by line invites the user to gut their own thread; it stays covered by the
+Summarize bundle. Every row is a removal checkbox carrying its own token delta
+(`[ ] -1.2k tokens  read_file × 3 — vibe/core/`), so the cost of a click is
+visible before it happens. `k`/`s`/`d`
+still set keep/summarize/drop directly for finer control; `[x]` on an idea
+means it is not carried forward.
+
+Ideas keep their earlier semantics: a kept idea is copied into the envelope
+verbatim *and* named in the summarizer's instructions — the verbatim copy is
+the guarantee, the instruction only improves the prose around it. Three
+actions per item:
 
 | Action | Meaning | Enforcement |
 |---|---|---|
@@ -48,6 +70,53 @@ tool output gets dropped. Three actions per item:
 
 The guarantee is mechanical, not a prompt: `verbatim` material is copied, and
 `purge`d material never reaches the model.
+
+**Reversibility.** Applying is not a one-way door. `AgentLoop.compact()`
+snapshots the history it is about to replace; `/context undo` restores it,
+splicing back any turns appended after the compaction (the envelope occupies
+slots 0–1, so everything past index 1 is new work and survives the undo). The
+snapshot is only stored when compaction actually succeeded, covers `/compact`
+and auto-compaction too, and is held in memory for the life of the session.
+The post-compaction session id is kept — only the messages travel back.
+
+**Saving the compacted context to `CONTEXT.md`.** The footer carries one
+optional checkbox, toggled with `c` and off by default:
+
+```
+  [ ] (Optional) do you want to move the compressed context to CONTEXT.md file?
+```
+
+It stays in the footer rather than joining the customization rows because
+there `[x]` means *removed*; a row where the mark meant *saved* would invert
+its sense beside rows where it does not. When it is on, the compaction summary
+— the actual compressed context, which `AgentLoop.compact()` already returns —
+is appended to `CONTEXT.md` in the working directory under a timestamped
+`## Compacted …` heading, together with the confirmed goal and the kept ideas.
+
+Appending, never rewriting: the file doubles as a running log across
+compactions and anything the user hand-wrote in it survives. The write happens
+only after compaction succeeds, and a failed write (read-only directory, bad
+permissions) is reported without disturbing the compaction, which has already
+landed.
+
+**Screen frame and submission.** The screen opens with `BEFORE: ~Xk tokens in
+context` and closes with `After compaction: ~X → ~Y tokens (kept A, removed
+B)` — the number being shrunk first, the projected outcome last, choices in
+between. Everything in between is one arrow-navigable list: recommendation
+bundles, files, ideas, tools, the CONTEXT.md checkbox, and a final `▶ Submit`
+row. `Enter`, `Space`, or a mouse click toggles the row under the cursor;
+nothing commits until the Submit row is activated, which applies every choice
+— triage actions, kept ideas, goal, and the CONTEXT.md save — at once. There
+is deliberately no Enter-anywhere-applies shortcut: Enter is selection, Submit
+is the only commit. The Submit label echoes the CONTEXT.md state (`… + save
+CONTEXT.md`) so the commit's full effect is readable on the line itself.
+
+**Bounded proposal.** The triage request must resolve while the user watches:
+the digest is capped at 6k tokens, the model is told to list only items whose
+action differs from the defaults (omission = default), and ideas are capped at
+4 — in the prompt and again in the parser. The reply size was the real driver
+of the old 45s timeouts (the backend was still generating when the deadline
+hit); the deadline itself is now 90s as margin, not as the fix.
 
 ## Architecture
 
@@ -59,11 +128,17 @@ The guarantee is mechanical, not a prompt: `verbatim` material is copied, and
   the budget and only matter in aggregate. Pure arithmetic, no model call, so
   the screen renders instantly.
 - `triage.py` — `propose_triage()` makes one secondary model call through the
-  injected `CompletionFn` (so usage is accounted) and returns per-item actions
-  plus one-line reasons. Every failure path — exception, malformed JSON, unknown
-  id, unknown action — degrades to `DEFAULT_ACTIONS`. It never raises.
-- `apply.py` — `build_plan()` turns actions into a `TriagePlan`;
-  `apply_purge()` produces the trimmed snapshot.
+  injected `CompletionFn` (so usage is accounted) and returns the inferred
+  goal, per-item actions, and one-line reasons. Goal, items, and ideas parse
+  independently — a malformed block costs only itself. Every failure path —
+  exception, malformed JSON, unknown id, unknown action — degrades to
+  `DEFAULT_ACTIONS`. It never raises.
+- `apply.py` — `build_plan()` turns actions, kept ideas, and the confirmed
+  goal into a `TriagePlan`; `apply_purge()` produces the trimmed snapshot.
+- `context_file.py` — `render_section()` builds the Markdown for one
+  compaction and `append_section()` writes it to `CONTEXT.md`. The timestamp is
+  a parameter rather than read from the clock, so the rendering is a pure
+  function and its tests assert on exact output.
 
 `CompactionManager.compact()` gains `purge_keys` and `preserve_messages`, both
 defaulting to empty — with no arguments the behaviour is byte-identical to
@@ -111,7 +186,8 @@ manager only mutates it on the final `reset()`.
   keyboard interaction.
 - `tests/cli/textual_ui/test_context_command_e2e.py` — drives the real app:
   types `/context`, asserts the inspector opens, Escape dismisses it without
-  touching history, and applying a drop removes that material.
+  touching history, applying a drop removes that material, and `/context undo`
+  brings the compacted history back (with a clean "nothing to undo" path).
 
 ## Not in scope
 

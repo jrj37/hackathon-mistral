@@ -5,6 +5,7 @@ import codecs
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum, auto
 import gc
 import os
@@ -184,6 +185,12 @@ from vibe.core.config import DEFAULT_THEME, AnyVibeConfig, ModelConfig
 from vibe.core.config.patch import escape_json_pointer_token
 from vibe.core.context_inspector.apply import TriagePlan, build_plan
 from vibe.core.context_inspector.breakdown import ContextBreakdown
+from vibe.core.context_inspector.context_file import (
+    CONTEXT_FILE_NAME,
+    ContextFileRequest,
+    append_section,
+    render_section,
+)
 from vibe.core.context_inspector.triage import TriageProposal
 from vibe.core.data_retention import DATA_RETENTION_MESSAGE
 from vibe.core.hooks.models import HookStartEvent
@@ -3388,6 +3395,10 @@ class VibeApp(App):  # noqa: PLR0904
             )
             return
 
+        if cmd_args.strip().lower() == "undo":
+            await self._undo_context_compaction()
+            return
+
         if len(self.agent_loop.messages) <= 1:
             await self._mount_and_scroll(
                 ErrorMessage(
@@ -3407,6 +3418,23 @@ class VibeApp(App):  # noqa: PLR0904
         # The proposal is advisory and can be slow: the screen is already usable.
         self._context_triage_task = asyncio.create_task(
             self._load_triage_proposal(inspector, breakdown)
+        )
+
+    async def _undo_context_compaction(self) -> None:
+        """Restore the pre-compaction history — the reversibility guarantee."""
+        restored = await self.agent_loop.undo_compaction()
+        if restored is None:
+            await self._mount_and_scroll(
+                ErrorMessage(
+                    "Nothing to undo — no compaction has run in this session.",
+                    collapsed=self._tools_collapsed,
+                )
+            )
+            return
+        await self._mount_and_scroll(
+            UserCommandMessage(
+                f"Compaction undone — {restored} messages restored to the context."
+            )
         )
 
     async def _load_triage_proposal(
@@ -3449,6 +3477,7 @@ class VibeApp(App):  # noqa: PLR0904
             message.actions,
             list(self.agent_loop.messages),
             message.kept_ideas,
+            goal=message.goal,
         )
         await self._switch_to_input_app()
 
@@ -3459,8 +3488,46 @@ class VibeApp(App):  # noqa: PLR0904
         compact_msg = CompactMessage()
         self.event_handler.current_compact = compact_msg
         await self._mount_and_scroll(compact_msg)
+        # The summary is only known once compaction ran, so the file is written
+        # from inside _run_compact rather than here.
+        context_file = (
+            ContextFileRequest(goal=message.goal, ideas=tuple(message.kept_ideas))
+            if message.save_context_md
+            else None
+        )
         self._agent_task = asyncio.create_task(
-            self._run_compact(compact_msg, old_session_id, plan=plan)
+            self._run_compact(
+                compact_msg, old_session_id, plan=plan, context_file=context_file
+            )
+        )
+
+    async def _write_context_file(
+        self, request: ContextFileRequest, summary: str
+    ) -> None:
+        """Append the compacted context to CONTEXT.md, reporting either way.
+
+        The compaction has already succeeded by the time this runs, so a write
+        failure is reported and nothing else — it must not present the
+        compaction as failed.
+        """
+        path = Path.cwd() / CONTEXT_FILE_NAME
+        try:
+            append_section(
+                path,
+                render_section(request.goal, request.ideas, summary, datetime.now()),
+            )
+        except OSError as exc:
+            logger.warning("Could not write %s", path, exc_info=exc)
+            await self._mount_and_scroll(
+                ErrorMessage(
+                    f"Compaction succeeded, but {CONTEXT_FILE_NAME} could not be "
+                    f"written: {exc}",
+                    collapsed=self._tools_collapsed,
+                )
+            )
+            return
+        await self._mount_and_scroll(
+            UserCommandMessage(f"Compacted context saved to {path}")
         )
 
     async def _run_compact(
@@ -3469,6 +3536,7 @@ class VibeApp(App):  # noqa: PLR0904
         old_session_id: str,
         extra_instructions: str = "",
         plan: TriagePlan | None = None,
+        context_file: ContextFileRequest | None = None,
     ) -> None:
         self._agent_running = True
         try:
@@ -3477,7 +3545,7 @@ class VibeApp(App):  # noqa: PLR0904
                 instructions = "\n\n".join(
                     part for part in (instructions, plan.summary_instructions) if part
                 )
-            await self.agent_loop.compact(
+            summary = await self.agent_loop.compact(
                 extra_instructions=instructions,
                 purge_keys=plan.purge_keys if plan else None,
                 preserve_messages=plan.preserve_messages if plan else (),
@@ -3485,6 +3553,8 @@ class VibeApp(App):  # noqa: PLR0904
             compact_msg.set_complete(
                 old_session_id=old_session_id, new_session_id=self.agent_loop.session_id
             )
+            if context_file is not None:
+                await self._write_context_file(context_file, summary)
 
         except asyncio.CancelledError:
             compact_msg.set_error("Compaction interrupted")

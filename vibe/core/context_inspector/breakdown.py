@@ -61,6 +61,13 @@ class ContextItem:
     message_indices: tuple[int, ...]
     message_keys: tuple[str, ...] = ()
     preview: str = ""
+    # Grouping target for tool results ("vibe/core/", "pytest", …). Lets the
+    # inspector split file reads from other tool output; empty for messages.
+    target: str = ""
+
+    @property
+    def is_file_target(self) -> bool:
+        return self.kind == "tool_result" and "/" in self.target
 
     @property
     def message_count(self) -> int:
@@ -215,6 +222,7 @@ def _build_tool_items(messages: Sequence[LLMMessage]) -> list[ContextItem]:
                 message_indices=tuple(indices),
                 message_keys=tuple(message_key(i, messages[i]) for i in indices),
                 preview=_preview(first.content or ""),
+                target=target,
             )
         )
     return items

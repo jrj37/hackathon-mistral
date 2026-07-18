@@ -98,7 +98,7 @@ class CommandRegistry:
             ),
             "context": Command(
                 aliases=frozenset(["/context"]),
-                description="Inspect what fills the context and choose what to keep before compacting",
+                description="Review your goal and Vibe's recommendations, customize what to remove, then compact — /context undo reverts",
                 handler="_show_context_inspector",
             ),
             "exit": Command(

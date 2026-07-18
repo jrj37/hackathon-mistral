@@ -1882,10 +1882,20 @@ FeedbackBar {
     max-height: 12;
 }
 
-.context-inspector-summary {
+.context-inspector-before {
     height: auto;
     text-style: bold;
-    color: $primary;
+    color: $secondary;
+}
+
+.context-inspector-projection {
+    height: auto;
+    text-style: bold;
+    color: $secondary;
+}
+
+.context-inspector-submit-row {
+    text-style: bold;
 }
 
 .context-inspector-status {
@@ -1929,10 +1939,19 @@ FeedbackBar {
     text-style: bold;
 }
 
+#context-inspector-goal-input {
+    height: 3;
+    margin: 0;
+    border: round $primary;
+}
+
 .context-inspector-footer {
     height: auto;
-    text-style: bold;
-    color: $secondary;
+    color: $text-muted;
+
+    &:ansi {
+        text-style: dim;
+    }
 }
 
 .context-inspector-help {

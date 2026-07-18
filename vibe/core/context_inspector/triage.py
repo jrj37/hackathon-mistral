@@ -37,14 +37,25 @@ DEFAULT_ACTIONS: dict[ItemKind, TriageAction] = {
 }
 
 # The user is watching this screen, so the request is bounded rather than
-# cache-friendly, and it always resolves within a predictable wait.
-DIGEST_MAX_TOKENS = 12_000
-PROPOSAL_TIMEOUT_SECONDS = 45.0
+# cache-friendly, and it always resolves within a predictable wait. The digest
+# budget and the idea cap both exist to keep the round-trip short: a 12k-token
+# digest plus an exhaustive JSON reply routinely blew past the old 45s timeout
+# (the backend was still generating when the deadline hit).
+DIGEST_MAX_TOKENS = 6_000
+PROPOSAL_TIMEOUT_SECONDS = 90.0
+# Hard ceiling on extracted ideas: bounds the reply size (the timeout's main
+# driver) and keeps the inspector list scannable.
+MAX_IDEAS = 4
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 _TRIAGE_INSTRUCTIONS = """\
 You are helping a developer decide what to keep before compacting an agent \
 conversation that is running out of context.
+
+First, state the user's GOAL: one sentence naming what they are trying to \
+achieve in this session, plus any constraints they stated (deadline, scope, \
+"don't touch X"). The inspector shows it back to the user as "is this your \
+goal?", so it must be recognisable to them at a glance.
 
 For every item below choose exactly one action:
 - "verbatim": preserve the text word for word. Reserve this for material that \
@@ -54,10 +65,17 @@ constraints, decisions.
 progress.
 - "purge": drop entirely without reading it into the summary. Use for bulky, \
 superseded, or redundant tool output — file reads that were re-read later, \
-searches that found nothing, listings already acted upon.
+searches that found nothing, listings already acted upon. In the reason, \
+prefer the words "duplicate", "obsolete", or "reproducible" when they apply: \
+the user decides from that one word.
 
 Be decisive: purging bulk tool output is what reclaims context. Preserving \
-everything defeats the purpose.
+everything defeats the purpose. Judge every item against the goal you stated.
+
+Keep your reply SHORT: list only the items whose action differs from the \
+default (user messages default to "verbatim", everything else to \
+"summarize"). Items you omit keep their default, so omission is a valid \
+answer.
 
 Then, separately, extract the IDEAS this conversation produced — the things \
 that would be a genuine loss if they vanished. An idea is a decision taken, a \
@@ -66,14 +84,16 @@ improvement proposed for a feature. Not a narration of what happened.
 
 For each idea write a "detail" that stands on its own: someone reading only \
 that sentence, with no other context, must be able to act on it. Name the \
-feature, file, or bug it concerns. Extract every distinct idea you find — \
-being exhaustive here matters more than being brief.
+feature, file, or bug it concerns. Give AT MOST 4 ideas — pick only the most \
+valuable ones.
 
 Reply with JSON only, no prose:
-{"items": [{"id": "<item id>", "action": "<action>", "reason": "<max 8 \
+{"goal": "<one sentence: what the user is trying to achieve, plus stated \
+constraints>",
+ "items": [{"id": "<item id>", "action": "<action>", "reason": "<max 8 \
 words>"}],
  "ideas": [{"title": "<max 8 words>", "detail": "<1-3 self-contained \
-sentences>", "keep": true}]}"""
+sentences>", "keep": true}]}  // at most 4 ideas"""
 
 
 @dataclass(frozen=True)
@@ -92,11 +112,17 @@ class Idea:
 
 @dataclass(frozen=True)
 class TriageProposal:
-    """Per-item actions and reasons, keyed by ``ContextItem.id``."""
+    """Per-item actions and reasons, keyed by ``ContextItem.id``.
+
+    ``goal`` is the model's one-sentence reading of what the user is trying to
+    achieve; the inspector shows it back as "is this your goal?" for the user
+    to confirm or rewrite.
+    """
 
     actions: dict[str, TriageAction]
     reasons: dict[str, str]
     ideas: tuple[Idea, ...] = ()
+    goal: str = ""
     failed: bool = False
     failure_reason: str = ""
 
@@ -164,6 +190,8 @@ def _parse_ideas(payload: object) -> tuple[Idea, ...]:
 
     ideas: list[Idea] = []
     for entry in entries:
+        if len(ideas) >= MAX_IDEAS:
+            break
         if not isinstance(entry, dict):
             continue
         detail = entry.get("detail")
@@ -186,6 +214,11 @@ def _parse_ideas(payload: object) -> tuple[Idea, ...]:
     return tuple(ideas)
 
 
+def _parse_goal(payload: object) -> str:
+    goal = payload.get("goal") if isinstance(payload, dict) else None
+    return goal.strip() if isinstance(goal, str) else ""
+
+
 def parse_triage_response(text: str, breakdown: ContextBreakdown) -> TriageProposal:
     """Read a triage payload, falling back per item on anything malformed.
 
@@ -202,11 +235,14 @@ def parse_triage_response(text: str, breakdown: ContextBreakdown) -> TriagePropo
     except ValueError:
         return TriageProposal(proposal.actions, {}, failed=True)
 
+    goal = _parse_goal(payload)
     ideas = _parse_ideas(payload)
     entries = payload.get("items") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
-        # Ideas may still have parsed; keep them rather than losing everything.
-        return TriageProposal(proposal.actions, {}, ideas, failed=not ideas)
+        # Goal and ideas may still have parsed; keep what survived.
+        return TriageProposal(
+            proposal.actions, {}, ideas, goal, failed=not (ideas or goal)
+        )
 
     actions = dict(proposal.actions)
     reasons: dict[str, str] = {}
@@ -224,7 +260,7 @@ def parse_triage_response(text: str, breakdown: ContextBreakdown) -> TriagePropo
         if isinstance(reason, str) and reason.strip():
             reasons[item_id] = reason.strip()
 
-    return TriageProposal(actions, reasons, ideas)
+    return TriageProposal(actions, reasons, ideas, goal)
 
 
 def render_digest(messages: Sequence[LLMMessage], *, max_tokens: int) -> str:
